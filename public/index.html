@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>三人语音通话</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: #0f1115; color: #e8eaed;
+  }
+  main { width: min(92vw, 480px); padding: 28px 0; }
+  h1 { font-size: 22px; margin: 0 0 20px; }
+  #join { display: flex; gap: 8px; }
+  input, button {
+    font: inherit; border-radius: 10px; border: 1px solid #333a45;
+    background: #171a21; color: inherit; padding: 10px 14px;
+  }
+  #room { flex: 1; min-width: 0; }
+  button { cursor: pointer; }
+  button.primary { background: #2f6fed; border-color: #2f6fed; color: white; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  #status { margin-top: 16px; color: #9aa4b2; min-height: 1.6em; }
+  #status.err { color: #ff8080; }
+  #status.ok { color: #6ee7a0; }
+  #panel { display: none; margin-top: 20px; padding: 18px; border: 1px solid #29303a; border-radius: 12px; }
+  #panel.show { display: block; }
+  #callState { display: flex; align-items: center; gap: 9px; margin-bottom: 18px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #6b7280; }
+  .dot.live { background: #34d399; box-shadow: 0 0 0 3px rgba(52,211,153,.18); }
+  #peerState { flex: 1; }
+  .volumeHead { display: flex; justify-content: space-between; margin-bottom: 4px; }
+  #volume { display: block; width: 100%; padding: 8px 0; accent-color: #4c8dff; }
+  .scale { display: flex; justify-content: space-between; color: #7d8794; font-size: 12px; }
+  .actions { display: flex; gap: 8px; margin-top: 18px; }
+  #hint { margin-top: 24px; font-size: 13px; color: #7d8794; }
+</style>
+</head>
+<body>
+<main>
+  <h1>三人语音通话</h1>
+  <div id="join">
+    <input id="room" placeholder="房间码，例如 1234" autocomplete="off" maxlength="32">
+    <button id="go" class="primary">加入</button>
+  </div>
+  <div id="status">三人输入相同房间码，自动互相连麦。</div>
+  <section id="panel">
+    <div id="callState">
+      <span class="dot" id="dot"></span>
+      <span id="peerState">等待其他成员…</span>
+    </div>
+    <div class="volumeHead">
+      <label for="volume">麦克风音量（发送端）</label>
+      <strong id="gainValue">100%</strong>
+    </div>
+    <input id="volume" type="range" min="0" max="3" step="0.05" value="1">
+    <div class="scale"><span>0% 静音</span><span>100% 原始</span><span>300% 放大</span></div>
+    <div class="actions">
+      <button id="mute">静音</button>
+      <button id="leave">挂断</button>
+    </div>
+  </section>
+  <div id="hint">
+    0～100% 为缩小，100～300% 为放大；调整只影响自己的麦克风。<br>
+    请使用耳机，其他设备需通过 HTTPS 访问。快捷键：M 静音。
+  </div>
+  <div id="remotes"></div>
+</main>
+
+<script>
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const statusEl = $('status');
+const panel = $('panel');
+const dot = $('dot');
+const peerStateEl = $('peerState');
+const muteBtn = $('mute');
+const goBtn = $('go');
+const leaveBtn = $('leave');
+const roomInput = $('room');
+const volumeInput = $('volume');
+const gainValue = $('gainValue');
+const remotes = $('remotes');
+
+const ICE = {
+  iceServers: [
+    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+  ],
+};
+
+let ws = null;
+let myId = null;
+let room = '';
+let joined = false;
+let muted = false;
+let rawStream = null;       // 原始麦克风，仅用于采集与清理
+let sendStream = null;      // 经 GainNode 处理后，真正发给其他两人的音频
+let audioContext = null;
+let gainNode = null;
+const peers = new Map();    // peerId -> { pc, pendingIce, audio }
+const members = new Set();  // 除自己之外的房间成员
+
+function setStatus(text, cls) {
+  statusEl.textContent = text;
+  statusEl.className = cls || '';
+}
+
+function send(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+/* ---------- 麦克风与增益 ---------- */
+
+async function startAudio() {
+  if (sendStream) return;
+  try {
+    rawStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
+      video: false,
+    });
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    audioContext = new AudioContextClass();
+    const source = audioContext.createMediaStreamSource(rawStream);
+    gainNode = audioContext.createGain();
+    const destination = audioContext.createMediaStreamDestination();
+
+    // 原始麦克风 -> 音量增益 -> WebRTC 发送轨道。不是扬声器音量。
+    source.connect(gainNode);
+    gainNode.connect(destination);
+    sendStream = destination.stream;
+    applyVolume();
+    applyMute();
+    await audioContext.resume();
+  } catch (err) {
+    fail(micErrorText(err));
+    throw err;
+  }
+}
+
+function applyVolume() {
+  const value = Math.max(0, Math.min(3, Number(volumeInput.value)));
+  if (gainNode) gainNode.gain.value = value;
+  gainValue.textContent = Math.round(value * 100) + '%';
+}
+
+function applyMute() {
+  if (sendStream) sendStream.getAudioTracks().forEach((track) => { track.enabled = !muted; });
+  muteBtn.textContent = muted ? '取消静音' : '静音';
+  muteBtn.classList.toggle('primary', muted);
+}
+
+/* ---------- WebSocket 信令 ---------- */
+
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws.onopen = () => send({ type: 'join', room });
+
+  // 串行处理异步信令，避免 setRemoteDescription / ICE 交叉执行。
+  let chain = Promise.resolve();
+  ws.onmessage = (ev) => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    chain = chain.then(() => handleSignal(msg)).catch((e) => console.warn('[signal]', e));
+  };
+
+  async function handleSignal(msg) {
+    switch (msg.type) {
+      case 'joined': {
+        joined = true;
+        myId = msg.id;
+        members.clear();
+        msg.peers.forEach((id) => members.add(id));
+        panel.classList.add('show');
+        await startAudio();
+        // 只有新加入者发 offer：第二人连第一人，第三人分别连前两人。
+        for (const id of msg.peers) await makeOffer(id);
+        refreshStatus();
+        break;
+      }
+      case 'peer-joined':
+        members.add(msg.id);
+        await ensurePeer(msg.id); // 先准备连接，等待新成员的 offer，不再反向发 offer。
+        refreshStatus();
+        break;
+      case 'offer': {
+        members.add(msg.from);
+        const peer = await ensurePeer(msg.from);
+        await peer.pc.setRemoteDescription(msg.sdp);
+        await flushIce(peer);
+        await peer.pc.setLocalDescription(await peer.pc.createAnswer());
+        send({ type: 'answer', to: msg.from, sdp: peer.pc.localDescription });
+        break;
+      }
+      case 'answer': {
+        const peer = peers.get(msg.from);
+        if (!peer) return;
+        await peer.pc.setRemoteDescription(msg.sdp);
+        await flushIce(peer);
+        break;
+      }
+      case 'ice': {
+        const peer = await ensurePeer(msg.from);
+        if (!peer.pc.remoteDescription) peer.pendingIce.push(msg.candidate);
+        else {
+          try { await peer.pc.addIceCandidate(msg.candidate); } catch (e) { console.warn(e); }
+        }
+        break;
+      }
+      case 'peer-left':
+        members.delete(msg.id);
+        teardownPeer(msg.id);
+        refreshStatus();
+        break;
+      case 'full':
+        fail('房间已满（最多 3 人）。请换一个房间码。');
+        break;
+      case 'error':
+        fail(msg.message || '服务器错误');
+        break;
+    }
+  }
+
+  ws.onclose = () => {
+    if (joined) fail('信令连接已断开。');
+  };
+  ws.onerror = () => {
+    if (!joined) fail('无法连接信令服务器。');
+  };
+}
+
+/* ---------- 每个远端成员各一条 WebRTC 连接 ---------- */
+
+async function ensurePeer(id) {
+  if (peers.has(id)) return peers.get(id);
+  await startAudio();
+  const pc = new RTCPeerConnection(ICE);
+  const peer = { pc, pendingIce: [], audio: null };
+  peers.set(id, peer);
+
+  sendStream.getTracks().forEach((track) => pc.addTrack(track, sendStream));
+
+  pc.ontrack = (ev) => {
+    const audio = document.createElement('audio');
+    audio.autoplay = true;
+    audio.playsInline = true;
+    audio.dataset.peer = id;
+    audio.srcObject = ev.streams[0];
+    peer.audio = audio;
+    remotes.appendChild(audio);
+    audio.play().catch(() => setStatus('浏览器暂停了自动播放，请再点击一次页面。', 'err'));
+  };
+  pc.onicecandidate = (ev) => {
+    if (ev.candidate) send({ type: 'ice', to: id, candidate: ev.candidate });
+  };
+  pc.onconnectionstatechange = refreshStatus;
+  return peer;
+}
+
+async function makeOffer(id) {
+  const peer = await ensurePeer(id);
+  await peer.pc.setLocalDescription(await peer.pc.createOffer());
+  send({ type: 'offer', to: id, sdp: peer.pc.localDescription });
+}
+
+async function flushIce(peer) {
+  const list = peer.pendingIce.splice(0);
+  for (const candidate of list) {
+    try { await peer.pc.addIceCandidate(candidate); } catch (e) { console.warn(e); }
+  }
+}
+
+function teardownPeer(id) {
+  const peer = peers.get(id);
+  if (!peer) return;
+  peers.delete(id);
+  try { peer.pc.close(); } catch {}
+  if (peer.audio) {
+    peer.audio.srcObject = null;
+    peer.audio.remove();
+  }
+}
+
+function refreshStatus() {
+  if (!joined) return;
+  const states = [...peers.values()].map((peer) => peer.pc.connectionState);
+  const connected = states.filter((state) => state === 'connected').length;
+  const failed = states.some((state) => state === 'failed');
+  const total = members.size;
+  peerStateEl.textContent = `房间 ${total + 1}/3 人 · 已接通 ${connected}/${total} 路`;
+  dot.classList.toggle('live', total > 0 && connected === total);
+  if (failed) {
+    setStatus('有连接失败。跨严格 NAT 网络时需要配置 TURN；同一局域网通常可直接连接。', 'err');
+  } else if (total === 0) {
+    setStatus('已进入房间，等待其他成员加入…');
+  } else if (connected === total) {
+    setStatus(total === 2 ? '三人语音已全部接通。' : '语音已接通，还可再邀请 1 人。', 'ok');
+  } else {
+    setStatus('正在建立语音连接…');
+  }
+}
+
+/* ---------- 清理与交互 ---------- */
+
+function stopAudio() {
+  if (rawStream) rawStream.getTracks().forEach((track) => track.stop());
+  if (sendStream) sendStream.getTracks().forEach((track) => track.stop());
+  rawStream = null;
+  sendStream = null;
+  gainNode = null;
+  if (audioContext) {
+    try { audioContext.close().catch(() => {}); } catch {}
+    audioContext = null;
+  }
+}
+
+function reset(text, cls) {
+  joined = false;
+  myId = null;
+  members.clear();
+  [...peers.keys()].forEach(teardownPeer);
+  stopAudio();
+  if (ws) { try { ws.close(); } catch {} }
+  ws = null;
+  panel.classList.remove('show');
+  goBtn.disabled = false;
+  roomInput.disabled = false;
+  dot.classList.remove('live');
+  setStatus(text, cls);
+}
+
+function fail(text) {
+  reset(text, 'err');
+}
+
+function micErrorText(err) {
+  const n = err && err.name;
+  if (n === 'NotAllowedError') return '麦克风被拒绝：请在浏览器地址栏的权限设置中允许麦克风。';
+  if (n === 'NotFoundError') return '没有找到麦克风设备。';
+  if (!window.isSecureContext) return '当前不是 HTTPS/localhost，浏览器禁止使用麦克风。';
+  return '无法获取麦克风：' + (err && err.message ? err.message : n || '未知错误');
+}
+
+goBtn.onclick = () => {
+  const code = roomInput.value.trim();
+  if (!code) { setStatus('请先输入房间码。', 'err'); roomInput.focus(); return; }
+  if (!window.isSecureContext) {
+    setStatus('请使用 HTTPS 地址；本机测试也可使用 localhost。', 'err');
+    return;
+  }
+  room = code;
+  goBtn.disabled = true;
+  roomInput.disabled = true;
+  history.replaceState(null, '', '#' + encodeURIComponent(code));
+  connect();
+};
+
+roomInput.addEventListener('keydown', (event) => { if (event.key === 'Enter') goBtn.click(); });
+volumeInput.oninput = applyVolume;
+muteBtn.onclick = () => { muted = !muted; applyMute(); };
+leaveBtn.onclick = () => reset('已挂断。');
+
+document.addEventListener('keydown', (event) => {
+  if (event.target.matches('input')) return;
+  if (event.code === 'KeyM' && joined) muteBtn.click();
+});
+document.addEventListener('pointerdown', () => {
+  document.querySelectorAll('#remotes audio').forEach((audio) => audio.play().catch(() => {}));
+});
+window.addEventListener('beforeunload', () => {
+  if (ws) ws.close();
+  stopAudio();
+});
+
+(function initRoom() {
+  const hash = decodeURIComponent(location.hash.replace(/^#/, '')).trim();
+  if (hash) roomInput.value = hash;
+})();
+</script>
+</body>
+</html>

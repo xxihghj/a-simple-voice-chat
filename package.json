@@ -1,0 +1,17 @@
+{
+  "name": "voicechat3",
+  "version": "1.0.0",
+  "private": true,
+  "description": "三人语音通话：原生 WebRTC + 定向 WebSocket 信令 + 麦克风增益",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "start:tls": "node server.js --tls --cert cert.pem --key key.pem",
+    "cert": "node scripts/gen-cert.js",
+    "test": "node test/run-all.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {}
+}
