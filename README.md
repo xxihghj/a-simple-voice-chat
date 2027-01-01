@@ -1,5 +1,5 @@
 ### a-simple-voice-chat ###
-# 三人语音通话（几乎零依赖） / Three-Person Voice Chat (Almost zero Dependencies)
+# 三人语音通话（几乎零依赖，仅是服务端需要node.js） / Three-Person Voice Chat (Almost zero Dependencies,just server need node.js)
 
 参考 `C:\Users\ASUS\voicechat` 实现，沿用 **Node.js + 原生 WebRTC + 手写 WebSocket 信令**，不需要 `npm install`。
 Based on the reference at `C:\Users\ASUS\voicechat`, using **Node.js + native WebRTC + hand-written WebSocket signaling**. No `npm install` required.
